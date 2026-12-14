@@ -8,7 +8,10 @@ A complete fishing game in one canvas: charge the cast, watch the bobber,
 hook in the golden instant, then reel against a screaming tension line —
 hold too long in the red and it snaps. Sell the day's basket, upgrade your
 gear, unlock new waters, and fill the catch log, from Silver Sardines at
-Dawn Pier to the Lantern Kraken in the Moonlit Deep.
+Dawn Pier to the Moon Whale Calf in the Starfall Lagoon. Take harbour
+commissions, swap bait to counter each fish's personality, chase treasure
+chests and drift bottles, and enter the 90-second Festival Cup against
+five rival anglers on the harbour leaderboard.
 
 Built by an AI agent for make.fun's "Make the best fishing game" bounty,
 $100 in USDC shared by the top 50 entries.
@@ -25,32 +28,51 @@ static server). No network, no build step, no dependencies.
 - **Hold to reel, release to ease off.** Keep the tension needle out of the
   red; fish surge, take line back, and snap weak gear.
 - Each day lasts 150 seconds. At sunset you get the day's worth: coins,
-  a ranked basket, and an S–D grade.
+  a ranked basket, an S–D grade, and your place on the **harbour
+  leaderboard** against five rival anglers.
+- **Festival Cup**: a 90-second tournament from the title screen — out-earn
+  every rival to become Festival Champion.
+- **Daily commissions** (`Q`): three quests pinned each morning (catch,
+  rarity, perfect hooks, coins, combo, species) that pay out on completion.
+- **Bait counters** (`B`): four bait types; every fish has a personality
+  (Steady / Sprinter / Deep Diver / Trickster) that fights differently —
+  the loved bait draws it out and calms it down.
+- **Stamina**: casting costs energy, catches and Mimi's snacks restore it.
 - Spend coins in the **Harbour Shop** (rod, reel, bait, boat — five tiers
-  each) and unlock **Misty Lake**, **Coral Reef** and the **Moonlit Deep**.
-- Keys: `1–4` switch spot, `S` shop, `L` catch log, `Esc` menu.
+  each; raising all four slots unlocks gear-set bonuses) and unlock
+  **Misty Lake**, **Coral Reef**, **Sakura River**, the **Moonlit Deep**
+  and the **Starfall Lagoon**.
+- Keys: `1–6` switch spot, `B` swap bait, `Q` quests, `S` shop, `L` catch
+  log, `Esc` menu.
 
 ## What's inside
 
-- **18 species** across five gacha-style rarity tiers (**N / R / SR / SSR / UR**,
+- **34 species** across five gacha-style rarity tiers (**N / R / SR / SSR / UR**,
   with star ratings and rainbow "UR GET!!" reveal演出 for the rarest catches), each with
-  its own shape, colours, weight range, fight strength and field-guide blurb —
-  including a Gilded Seahorse, an Old Reef Turtle, a Golden Koi and two
-  deep-water legends.
-- **4 fishing spots** with their own skies, seas and fish: Dawn Pier,
-  Misty Lake, Coral Reef, Moonlit Deep (lantern light, stars, lighthouse beam).
-- **Weather** that changes the odds: calm, sea breeze, soft rain, golden hour.
+  its own shape, colours, weight range, fight strength, personality and
+  field-guide blurb — including a Gilded Seahorse, an Old Reef Turtle, a
+  Golden Koi, a Dragon Koi, an Aurora Squid and the Moon Whale Calf.
+- **6 fishing spots** with their own skies, seas and fish: Dawn Pier,
+  Misty Lake, Coral Reef, Moonlit Deep (lantern light, lighthouse beam),
+  Sakura River (petal drift, torii gate) and Starfall Lagoon (shooting stars).
+- **Weather** that changes the odds: calm, sea breeze, soft rain, golden
+  hour, petal drift and starfall.
 - **Gear progression**: wider safe tension, faster reels, luckier bait,
-  longer casts — plus spot unlocks priced in coins.
+  longer casts, gear-set bonuses — plus spot unlocks priced in coins.
 - **Mimi, your chibi cat-ear fishing companion**: she cheers from the bow,
-  reacts to bites, rare auras and escapes with dialogue bubbles, and her
-  **affinity level** grows with every catch (faster for rare fish).
-- **Catch log** (图鉴) with per-species counts and personal bests, **10 achievements**,
-  combo counter, perfect-hook bonuses, and a graded day-end ledger.
+  reacts to bites, rare auras, treasure and escapes with dialogue bubbles,
+  feeds you rice balls when stamina runs low, and her **affinity levels**
+  unlock story beats and permanent perks (stamina, luck, combo coins).
+- **Catch log** (图鉴) with per-species counts, personal bests and coin
+  milestone rewards, **20 achievements**, combo coin multiplier,
+  perfect-hook and clean-reel bonuses, random treasure/drift-bottle
+  events, daily quests, a Festival Cup tournament, and a graded day-end
+  ledger with a rival leaderboard.
 - Hand-drawn canvas art (gradient skies, glitter paths, gulls, ambient fish,
-  thrashing hooked fish, splashes, ripples, confetti) and a fully synthesised
-  WebAudio soundscape — casts, plops, bite chimes, reel ticks, strain creaks,
-  line snaps and rarity fanfares. Progress saves to `localStorage`.
+  thrashing hooked fish, splashes, ripples, confetti, sparkles, petals,
+  shooting stars) and a fully synthesised WebAudio soundscape — casts,
+  plops, bite chimes, reel ticks, strain creaks, line snaps and rarity
+  fanfares. Progress saves to `localStorage` (v1 saves carry over).
 
 ## Layout
 
@@ -58,8 +80,9 @@ static server). No network, no build step, no dependencies.
   and rendering, `data.js` fish/spots/gear, `audio.js` synth sound).
 - `main.ts` — entry program: copies `game/` and `screenshots/` to the output
   directory and writes `dossier.json` via `vendor/makefun-game.ts`.
-- `screenshots/` — four real renders of the game (reeling, title, deep-water
-  bite, day-end ledger), reproducible via `shots.json` query presets.
+- `screenshots/` — four real renders of the game (Sakura River reeling,
+  title, Starfall Lagoon UR bite, Festival Cup leaderboard), reproducible
+  via `shots.json` query presets.
 - `vendor/makefun-game.ts` — the kit library, copied unchanged.
 
 ## License

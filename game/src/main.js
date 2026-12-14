@@ -2,7 +2,10 @@
 // Loop: charge a cast -> wait for the bite -> hook in the golden instant ->
 // reel against tension without snapping -> sell, upgrade, log the catch.
 // Simulation state lives here; rendering reads it. DOM only carries the canvas.
-import { FISH, SPOTS, GEAR, ACHIEVEMENTS, RARITY, WEATHERS, MIMI_LINES } from './data.js';
+import {
+  FISH, SPOTS, GEAR, ACHIEVEMENTS, RARITY, WEATHERS, MIMI_LINES,
+  BAITS, PERSONALITIES, PERSONALITY_LABEL, AFFINITY_REWARDS, RIVALS, QUEST_TEMPLATES,
+} from './data.js';
 import { sfx, setMuted, isMuted } from './audio.js';
 
 const canvas = document.getElementById('game');
@@ -32,8 +35,12 @@ function freshSave() {
   return {
     coins: 30, totalCaught: 0, totalEarned: 0, bestRarity: -1, perfectHooks: 0,
     collection: {}, gear: { rod: 0, reel: 0, bait: 0, boat: 0 },
-    unlockedSpots: [true, false, false, false], achievements: [], visitedDeep: false,
+    unlockedSpots: [true, false, false, false, false, false], achievements: [], visitedDeep: false,
+    visitedSakura: false, visitedStarfall: false,
     day: 1, bestDayCoins: 0, muted: false, affinity: 0,
+    // v2 additions (old v1 saves merge over these defaults)
+    bestCombo: 0, treasures: 0, questsDone: 0, cupWon: false, cupBest: 0,
+    baitType: 0, guideMilestones: [], affinitySeen: [],
   };
 }
 let save = freshSave();
@@ -41,13 +48,20 @@ try {
   const raw = localStorage.getItem(SAVE_KEY);
   if (raw) save = Object.assign(freshSave(), JSON.parse(raw));
 } catch { /* private mode */ }
+// migrate v1 saves: pad the spot list to six waters, fill any missing fields
+while (save.unlockedSpots.length < SPOTS.length) save.unlockedSpots.push(false);
+save.gear = Object.assign({ rod: 0, reel: 0, bait: 0, boat: 0 }, save.gear);
+save.collection = save.collection || {};
+save.achievements = save.achievements || [];
+save.guideMilestones = save.guideMilestones || [];
+save.affinitySeen = save.affinitySeen || [];
 setMuted(!!save.muted);
 function persist() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch { /* ignore */ } }
 
 // ---------- day / session state ----------
 const DAY_SECONDS = 150;
 const G = {
-  screen: 'title', // title | play | shop | log | dayend
+  screen: 'title', // title | play | shop | log | quests | dayend
   spot: 0, weather: WEATHERS[0], timeLeft: DAY_SECONDS, dayCoins: 0, dayCaught: [],
   phase: 'idle', // idle | charging | flying | waiting | bite | reeling | caught | escaped
   power: 0, powerDir: 1, bobber: null, castDist: 0, biteTimer: 0, biteWindow: 0,
@@ -55,6 +69,9 @@ const G = {
   catchCard: null, message: '', messageT: 0, combo: 0, perfect: false,
   particles: [], ripples: [], floaters: [], gulls: [], ambientFish: [],
   t: 0, shake: 0, toast: null, shopScroll: 0, logScroll: 0, hover: null,
+  // v2: stamina, quests, tournament, events
+  stamina: 100, mode: 'day', quests: [], dayPerfect: 0, dayRare: 0,
+  maxTension: 0, fishPersonality: 'steady', eventNote: '',
 };
 let buttons = [];
 
@@ -76,38 +93,134 @@ function gearCost(g) {
   if (lvl >= g.tiers.length - 1) return null;
   return Math.round(g.base * Math.pow(2.1, lvl));
 }
-const rodSafe = () => 0.62 + save.gear.rod * 0.07;       // tension danger threshold
+const affinityLevel = () => Math.floor(Math.sqrt(save.affinity / 6)) + 1;
+const setBonus = () => { // gear set effect: every slot at tier N
+  const m = Math.min(save.gear.rod, save.gear.reel, save.gear.bait, save.gear.boat);
+  return m >= 3 ? { name: 'Moonlit Set', luck: 1.5, safe: 0.08 }
+    : m >= 2 ? { name: 'Harbour Set', luck: 1.3, safe: 0.05 }
+    : m >= 1 ? { name: 'Lantern Set', luck: 1.15, safe: 0.02 }
+    : { name: '', luck: 1, safe: 0 };
+};
+const affinityLuck = () => (affinityLevel() >= 5 ? 1.3 : affinityLevel() >= 3 ? 1.15 : 1);
+const maxStamina = () => 100 + (affinityLevel() >= 2 ? 20 : 0) + (affinityLevel() >= 5 ? 30 : 0);
+const rodSafe = () => 0.62 + save.gear.rod * 0.07 + setBonus().safe; // tension danger threshold
 const reelSpeed = () => 1 + save.gear.reel * 0.28;
-const baitLuck = () => 1 + save.gear.bait * 0.45;
+const baitLuck = () => (1 + save.gear.bait * 0.45) * setBonus().luck * affinityLuck();
 const boatReach = () => 1 + save.gear.boat * 0.16;
+const comboMult = () => 1 + Math.min(G.combo, 12) * (affinityLevel() >= 4 ? 0.09 : 0.04);
 
-function startDay() {
+// deterministic per-fish personality (stable across saves and sessions)
+function personalityOf(f) {
+  let h = 0;
+  for (const ch of f.id) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return PERSONALITIES[h % PERSONALITIES.length];
+}
+const currentBait = () => BAITS[save.baitType % BAITS.length];
+const baitMatches = f => currentBait().loves === personalityOf(f);
+
+// three harbour commissions per day, rolled from the day number alone
+function rollQuests(day) {
+  let s = (day * 2654435761) >>> 0;
+  const next = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  const pool = [...QUEST_TEMPLATES];
+  const out = [];
+  for (let i = 0; i < 3 && pool.length; i++) {
+    const tpl = pool.splice((next() * pool.length) | 0, 1)[0];
+    const target = tpl.target[Math.min(tpl.target.length - 1, (next() * tpl.target.length) | 0 + (day > 6 ? 1 : 0))];
+    out.push({ id: tpl.id, icon: tpl.icon, text: tpl.text(target), target, reward: tpl.reward(target), done: false });
+  }
+  return out;
+}
+function questProgress(q) {
+  switch (q.id) {
+    case 'catchN': return G.dayCaught.length;
+    case 'rareN': return G.dayRare;
+    case 'perfectN': return G.dayPerfect;
+    case 'coinsN': return G.dayCoins;
+    case 'comboN': return G.combo;
+    case 'speciesN': return new Set(G.dayCaught.map(c => c.fish.id)).size;
+    default: return 0;
+  }
+}
+function checkQuests() {
+  for (const q of G.quests) {
+    if (!q.done && questProgress(q) >= q.target) {
+      q.done = true;
+      save.coins += q.reward; save.questsDone += 1;
+      toast(`📜 Quest complete! +${q.reward}🪙`, q.text);
+      G.mimiLine = pick(MIMI_LINES.quest); G.mimiT = 3.2;
+      confetti(W / 2, H * 0.3, 50);
+      persist();
+    }
+  }
+}
+// rival scores for the leaderboard, deterministic from the day number
+function rivalScores(day, cup = false) {
+  let s = ((day + (cup ? 977 : 0)) * 2246822519) >>> 0;
+  const next = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };
+  return RIVALS.map(r => ({
+    name: r.name, emoji: r.emoji,
+    score: Math.round((cup ? 330 : 260) * r.skill * (0.72 + next() * 0.62)),
+  }));
+}
+
+function markVisited() {
+  if (G.spot === 3) save.visitedDeep = true;
+  if (G.spot === 4) save.visitedSakura = true;
+  if (G.spot === 5) save.visitedStarfall = true;
+}
+function startDay(mode = 'day') {
   G.screen = 'play';
-  G.timeLeft = DAY_SECONDS;
+  G.mode = mode;
+  G.timeLeft = mode === 'cup' ? 90 : DAY_SECONDS;
   G.dayCoins = 0; G.dayCaught = []; G.combo = 0;
+  G.dayPerfect = 0; G.dayRare = 0; G.eventNote = '';
+  G.stamina = maxStamina();
+  G.quests = rollQuests(save.day);
   G.phase = 'idle'; G.bobber = null; G.fish = null; G.catchCard = null;
-  G.weather = pick(WEATHERS);
-  if (G.spot === 3) { save.visitedDeep = true; }
-  say(`Day ${save.day} at ${SPOTS[G.spot].name} — ${G.weather.name}. Hold to charge your cast!`);
+  // starfall weather loves the lagoon; petal drift loves the river
+  G.weather = G.spot === 5 && rnd() < 0.55 ? WEATHERS[5]
+    : G.spot === 4 && rnd() < 0.5 ? WEATHERS[4] : pick(WEATHERS);
+  markVisited();
+  say(mode === 'cup'
+    ? `🏆 Festival Cup at ${SPOTS[G.spot].name} — 90 seconds, beat the rivals!`
+    : `Day ${save.day} at ${SPOTS[G.spot].name} — ${G.weather.name}. Hold to charge your cast!`);
   checkAchievements();
 }
 
 function endDay() {
   G.screen = 'dayend';
   save.bestDayCoins = Math.max(save.bestDayCoins, G.dayCoins);
+  if (G.mode === 'cup') {
+    save.cupBest = Math.max(save.cupBest, G.dayCoins);
+    const top = Math.max(...rivalScores(save.day, true).map(r => r.score));
+    if (G.dayCoins > top && !save.cupWon) {
+      save.cupWon = true;
+      toast('🏆 FESTIVAL CHAMPION!', 'Mimi is doing a victory dance on the bow');
+      confetti(W / 2, H * 0.3, 140);
+    }
+  }
   save.day += 1;
   persist();
+  checkAchievements();
   sfx.catch(2);
 }
 
 // ---------- fishing simulation ----------
 function beginCharge() {
   if (G.phase !== 'idle') return;
+  if (G.stamina < 6) { // Mimi's emergency rice ball — never a hard lock
+    G.stamina = Math.min(maxStamina(), G.stamina + 35);
+    G.mimiLine = pick(MIMI_LINES.tired); G.mimiT = 3;
+    floater(W * 0.3, H * 0.42, '🍙 +35 stamina', '#ffd9ec');
+    sfx.coin();
+  }
   G.phase = 'charging'; G.power = 0; G.powerDir = 1;
 }
 function releaseCast() {
   if (G.phase !== 'charging') return;
   const p = G.power;
+  G.stamina = Math.max(0, G.stamina - (4 + p * 7));
   G.castDist = clamp(p, 0.08, 1) * boatReach();
   const waterY = H * 0.62;
   const fromX = W * 0.30, fromY = H * 0.40;
@@ -123,7 +236,9 @@ function rollFish() {
   const luck = baitLuck() * G.weather.rare * (0.7 + G.castDist * 0.7);
   const weights = pool.map(f => {
     const base = [100, 42, 15, 5, 1.6][f.rarity];
-    return base * Math.pow(luck, f.rarity * 0.9);
+    // bait counter: the loved personality shows up far more often
+    const baitBoost = baitMatches(f) ? 2.1 : 0.82;
+    return base * Math.pow(luck, f.rarity * 0.9) * baitBoost;
   });
   let sum = weights.reduce((a, b) => a + b, 0), roll = rnd() * sum;
   for (let i = 0; i < pool.length; i++) { roll -= weights[i]; if (roll <= 0) return pool[i]; }
@@ -142,7 +257,8 @@ function hookAttempt() {
     else { sfx.hook(); say('Hooked! Hold to reel — ease off when the line screams.'); }
     G.phase = 'reeling';
     G.fishDist = 0.55 + G.castDist * 0.45; // 0 = at the boat
-    G.tension = 0.25; G.strain = 0;
+    G.tension = 0.25; G.strain = 0; G.maxTension = 0.25;
+    G.fishPersonality = personalityOf(G.fish);
     G.fishStamina = golden ? 0.75 : 1;
     splash(G.bobber.x, G.bobber.y, 26);
     G.shake = 5;
@@ -153,7 +269,9 @@ function hookAttempt() {
 }
 function landFish() {
   const f = G.fish, w = G.fishWeight;
-  const value = Math.round(f.price * (0.7 + w / f.w[1]) * (G.perfect ? 1.25 : 1));
+  const cleanReel = G.maxTension < rodSafe(); // never touched the red
+  const mult = comboMult() * (G.mode === 'cup' ? 1.15 : 1);
+  const value = Math.round(f.price * (0.7 + w / f.w[1]) * (G.perfect ? 1.25 : 1) * (cleanReel ? 1.15 : 1) * mult);
   save.coins += value; save.totalEarned += value; save.totalCaught += 1;
   save.bestRarity = Math.max(save.bestRarity, f.rarity);
   const rec = save.collection[f.id] || { count: 0, best: 0 };
@@ -162,15 +280,65 @@ function landFish() {
   G.dayCoins += value;
   G.dayCaught.push({ fish: f, weight: w, value });
   G.combo += 1;
+  save.bestCombo = Math.max(save.bestCombo, G.combo);
+  if (f.rarity >= 2) G.dayRare += 1;
+  if (G.perfect) G.dayPerfect += 1;
+  G.stamina = Math.min(maxStamina(), G.stamina + 5 + f.rarity * 2);
+  const levelBefore = affinityLevel();
   save.affinity += 1 + f.rarity * 2;
-  G.mimiLine = pick(f.rarity >= 2 ? MIMI_LINES.rare : MIMI_LINES.caught); G.mimiT = 3.4;
-  G.catchCard = { fish: f, weight: w, value, t: 0, isNew: rec.count === 1 };
+  const levelAfter = affinityLevel();
+  // random harbour events: treasure chest / drift bottle / snack gift
+  G.eventNote = '';
+  const eventRoll = rnd();
+  if (eventRoll < 0.07) {
+    const loot = Math.round(rr(40, 120) * (1 + f.rarity * 0.4));
+    save.coins += loot; save.treasures += 1;
+    G.eventNote = `🧰 Treasure chest! +${loot} coins`;
+    G.mimiLine = pick(MIMI_LINES.treasure);
+  } else if (eventRoll < 0.13) {
+    save.affinity += 4; save.treasures += 1;
+    G.eventNote = '🍾 Drift bottle: a kind note (+affinity)';
+    G.mimiLine = pick(MIMI_LINES.treasure);
+  } else if (eventRoll < 0.18) {
+    G.stamina = maxStamina();
+    G.eventNote = '🍙 Mimi\'s snack: stamina fully restored';
+  }
+  // catch-log milestone rewards
+  const species = Object.keys(save.collection).length;
+  for (const milestone of [8, 16, 24, 34]) {
+    if (species >= milestone && !save.guideMilestones.includes(milestone)) {
+      save.guideMilestones.push(milestone);
+      const prize = milestone * 18;
+      save.coins += prize;
+      G.eventNote = (G.eventNote ? G.eventNote + ' · ' : '') + `📖 Guide ${milestone} species: +${prize} coins`;
+    }
+  }
+  if (!G.mimiLine || G.eventNote === '') {
+    G.mimiLine = pick(f.rarity >= 2 ? MIMI_LINES.rare : MIMI_LINES.caught);
+  }
+  G.mimiT = 3.4;
+  G.catchCard = {
+    fish: f, weight: w, value, t: 0, isNew: rec.count === 1,
+    cleanReel, combo: G.combo, eventNote: G.eventNote,
+    personality: personalityOf(f),
+  };
   G.phase = 'caught';
   splash(W * 0.34, H * 0.60, 60);
-  confetti(W * 0.34, H * 0.42, f.rarity >= 3 ? 90 : 36);
+  confetti(W * 0.34, H * 0.42, f.rarity >= 4 ? 150 : f.rarity >= 3 ? 90 : 36);
+  if (f.rarity >= 3) { G.shake = 6; for (let i = 0; i < 5; i++) confetti(rr(W * 0.2, W * 0.8), rr(H * 0.2, H * 0.45), 26); }
   sfx.catch(f.rarity); setTimeout(() => sfx.coin(), 350);
   say(`Caught a ${f.name}! ${w.toFixed(2)} kg · +${value} coins`);
+  checkQuests();
   checkAchievements();
+  if (levelAfter > levelBefore) {
+    const reward = AFFINITY_REWARDS.find(r => r.level === levelAfter);
+    if (reward && !save.affinitySeen.includes(levelAfter)) {
+      save.affinitySeen.push(levelAfter);
+      setTimeout(() => toast(`💗 Affinity Lv.${levelAfter} — ${reward.name}`, reward.desc), 900);
+      G.mimiLine = reward.line; G.mimiT = 5;
+      persist();
+    }
+  }
 }
 function loseFish(why) {
   G.phase = 'escaped'; G.escapeT = 0; G.combo = 0;
@@ -215,7 +383,16 @@ function update(dt) {
   G.ripples = G.ripples.filter(r => (r.t += dt) < 1.4 && (r.r += dt * 55) > 0);
   G.floaters = G.floaters.filter(f => (f.t += dt) < 1.6 && (f.y -= dt * 42) > -50);
 
+  // drifting sparkles for the anime shimmer (denser under starfall)
+  if (rnd() < dt * (G.weather.id === 'starfall' ? 9 : 2.2)) {
+    G.particles.push({
+      x: rr(0, W), y: rr(H * 0.08, H * 0.66), vx: rr(-14, 14), vy: rr(8, 30),
+      g: -6, life: rr(1.2, 2.4), t: 0, r: rr(1.4, 3.2),
+      color: G.weather.id === 'petal' ? '#ffb7d5' : '#ffe9a8', kind: 'sparkle', rot: rr(0, 6.3),
+    });
+  }
   if (G.screen !== 'play') return;
+  G.stamina = Math.min(maxStamina(), G.stamina + dt * 1.6);
   if (!SHOT) {
     G.timeLeft -= dt;
     if (G.timeLeft <= 0 && (G.phase === 'idle' || G.phase === 'caught' || G.phase === 'escaped')) { endDay(); return; }
@@ -262,7 +439,18 @@ function update(dt) {
       break;
     case 'reeling': {
       const f = G.fish;
-      const surge = Math.sin(G.t * (1.6 + f.fight)) > 0.55 ? 1.7 : 1; // fish lunges
+      // personality shapes the fight; the loved bait calms it down
+      const calm = baitMatches(f) ? 0.78 : 1;
+      const wave = Math.sin(G.t * (1.6 + f.fight));
+      let surge = wave > 0.55 ? 1.7 : 1;                    // base lunge
+      let pullBack = 0.035;                                 // line taken when easing
+      if (G.fishPersonality === 'sprinter') surge = wave > 0.72 ? 2.3 : 0.92;
+      else if (G.fishPersonality === 'diver') { surge = 1.18; pullBack = 0.062; }
+      else if (G.fishPersonality === 'actor') {
+        const cycle = (G.t * 0.45) % 1;                     // fake calm, then burst
+        surge = cycle > 0.78 ? 2.5 : 0.72;
+      }
+      surge = 1 + (surge - 1) * calm;
       if (G.holding) {
         G.tension += dt * (0.40 + f.fight * 0.24) * surge;
         G.fishDist -= dt * 0.20 * reelSpeed() * (G.tension > rodSafe() ? 0.45 : 1);
@@ -270,8 +458,9 @@ function update(dt) {
         if (G.tension > rodSafe() + 0.18 && rnd() < dt * 6) sfx.strain();
       } else {
         G.tension -= dt * 1.05;
-        G.fishDist += dt * 0.035 * f.fight * surge; // it takes line back
+        G.fishDist += dt * pullBack * f.fight * surge * calm; // it takes line back
       }
+      G.maxTension = Math.max(G.maxTension, G.tension);
       G.tension = clamp(G.tension, 0, 1.15);
       G.fishDist = clamp(G.fishDist, 0, 1.05);
       const b = G.bobber;
@@ -396,7 +585,7 @@ function drawScene() {
   const sky = ctx.createLinearGradient(0, 0, 0, waterY);
   sky.addColorStop(0, spot.sky[2]); sky.addColorStop(0.55, spot.sky[1]); sky.addColorStop(1, spot.sky[0]);
   ctx.fillStyle = sky; ctx.fillRect(0, 0, W, waterY + 2);
-  const night = G.spot === 3;
+  const night = G.spot === 3 || G.spot === 5;
   // stars / sun / moon
   if (night) {
     ctx.fillStyle = 'rgba(255,255,255,.85)';
@@ -468,6 +657,36 @@ function drawScene() {
       x === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
     }
     ctx.stroke();
+  }
+  // sakura petals over the river (and whenever petal drift blows in)
+  if (G.spot === 4 || G.weather.id === 'petal') {
+    ctx.fillStyle = 'rgba(255,183,213,.85)';
+    for (let i = 0; i < 42; i++) {
+      const px = (i * 173.9 + G.t * (26 + (i % 5) * 7)) % (W + 60) - 30;
+      const py = (i * 97.3 + G.t * (18 + (i % 4) * 6)) % (H * 0.72);
+      ctx.save(); ctx.translate(px + Math.sin(G.t * 2 + i) * 14, py); ctx.rotate(G.t * 1.6 + i);
+      ctx.beginPath(); ctx.ellipse(0, 0, 6.5, 3.6, 0, 0, 6.3); ctx.fill(); ctx.restore();
+    }
+    // shrine torii silhouette on the far bank
+    const tx = W * 0.865, ty = waterY - 8;
+    ctx.fillStyle = 'rgba(176,58,72,.92)';
+    ctx.fillRect(tx - 52, ty - 96, 104, 10);
+    ctx.fillRect(tx - 40, ty - 76, 80, 7);
+    ctx.fillRect(tx - 38, ty - 96, 9, 96); ctx.fillRect(tx + 29, ty - 96, 9, 96);
+    ctx.fillRect(tx - 4, ty - 86, 8, 22);
+  }
+  // shooting stars over the lagoon / during starfall weather
+  if (G.spot === 5 || G.weather.id === 'starfall') {
+    for (let i = 0; i < 3; i++) {
+      const cycle = (G.t * 0.16 + i * 0.37) % 1;
+      if (cycle > 0.32) continue;
+      const p = cycle / 0.32;
+      const sx = W * (0.18 + i * 0.3) + p * W * 0.22, sy = H * 0.07 + p * H * 0.2;
+      const grad = ctx.createLinearGradient(sx, sy, sx - 110, sy - 52);
+      grad.addColorStop(0, 'rgba(255,255,255,.95)'); grad.addColorStop(1, 'rgba(255,233,168,0)');
+      ctx.strokeStyle = grad; ctx.lineWidth = 3; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - 110, sy - 52); ctx.stroke();
+    }
   }
   // rain
   if (G.weather.id === 'rain' && G.screen === 'play') {
@@ -581,11 +800,9 @@ function mimiBubble(x, y) {
   text('Mimi: ' + G.mimiLine, x + w / 2, y + 23, 15, '#7a2a4a', 'center', 700, 'system-ui, sans-serif');
   ctx.restore();
 }
-const affinityLevel = () => Math.floor(Math.sqrt(save.affinity / 6)) + 1;
-
 function drawBoatAndAngler(waterY) {
   const bx = W * 0.20, by = waterY + 34 + Math.sin(G.t * 1.6) * 4;
-  const night = G.spot === 3;
+  const night = G.spot === 3 || G.spot === 5;
   // reflection
   ctx.save(); ctx.globalAlpha = 0.16; ctx.fillStyle = '#000';
   ctx.beginPath(); ctx.ellipse(bx + 30, by + 42, 150, 13, 0, 0, 6.3); ctx.fill(); ctx.restore();
@@ -697,6 +914,15 @@ function drawParticles() {
     if (p.kind === 'confetti') {
       ctx.translate(p.x, p.y); ctx.rotate(p.rot || 0);
       ctx.fillStyle = p.color; ctx.fillRect(-p.r, -p.r * 0.5, p.r * 2, p.r);
+    } else if (p.kind === 'sparkle') {
+      ctx.translate(p.x, p.y); ctx.rotate(p.rot || 0);
+      ctx.fillStyle = p.color; ctx.shadowColor = p.color; ctx.shadowBlur = 9;
+      const r = p.r * (1 + Math.sin(G.t * 6 + p.x) * 0.35);
+      ctx.beginPath();
+      ctx.moveTo(0, -r * 2.1); ctx.quadraticCurveTo(0, 0, r * 2.1, 0);
+      ctx.quadraticCurveTo(0, 0, 0, r * 2.1); ctx.quadraticCurveTo(0, 0, -r * 2.1, 0);
+      ctx.quadraticCurveTo(0, 0, 0, -r * 2.1);
+      ctx.fill();
     } else {
       ctx.fillStyle = p.color + (a * 0.9) + ')';
       ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.3); ctx.fill();
@@ -712,14 +938,29 @@ function drawParticles() {
 
 function drawHUD() {
   const spot = SPOTS[G.spot];
-  panel(16, 14, 352, 64);
+  panel(16, 14, 392, 64);
   text(`🪙 ${save.coins}`, 34, 36, 24, '#ffd97a', 'left', 800, 'system-ui, sans-serif');
   text(`Day ${save.day} · ${spot.name}`, 34, 62, 16, '#cfe4f5', 'left', 600, 'system-ui, sans-serif');
-  text(`${G.weather.name} · basket ${G.dayCaught.length} · +${G.dayCoins} today`, 196, 36, 15, '#9fd8c9', 'left', 600, 'system-ui, sans-serif');
-  text(`💗 Mimi Lv.${affinityLevel()}`, 196, 62, 15, '#ff9ecb', 'left', 700, 'system-ui, sans-serif');
-  if (G.combo >= 2) text(`🔥 combo ×${G.combo}`, 18, 152, 17, '#ffb27a', 'left', 800, 'system-ui, sans-serif');
+  text(`${G.weather.name}`, 208, 36, 15, '#9fd8c9', 'left', 600, 'system-ui, sans-serif');
+  text(`basket ${G.dayCaught.length} · +${G.dayCoins} · 💗 Lv.${affinityLevel()}`, 208, 62, 15, '#ff9ecb', 'left', 700, 'system-ui, sans-serif');
+  if (G.combo >= 2) {
+    rrPath(16, 192, 252, 34, 17); ctx.fillStyle = 'rgba(52,26,8,.82)'; ctx.fill();
+    rrPath(16, 192, 252, 34, 17); ctx.strokeStyle = 'rgba(255,178,122,.6)'; ctx.stroke();
+    text(`🔥 combo ×${G.combo} · coins ×${comboMult().toFixed(2)}`, 142, 210, 16, '#ffb27a', 'center', 800, 'system-ui, sans-serif');
+  }
+  // stamina bar + bait chip (tap / B to swap bait)
+  panel(16, 140, 252, 46);
+  text('⚡', 34, 163, 16, '#ffd97a', 'center');
+  rrPath(50, 155, 150, 15, 8); ctx.fillStyle = 'rgba(255,255,255,.16)'; ctx.fill();
+  const stFrac = clamp(G.stamina / maxStamina(), 0, 1);
+  const stGrad = ctx.createLinearGradient(50, 0, 200, 0);
+  stGrad.addColorStop(0, '#7fe0a8'); stGrad.addColorStop(1, stFrac < 0.25 ? '#ff7d5e' : '#ffd257');
+  rrPath(50, 155, 150 * stFrac, 15, 8); ctx.fillStyle = stGrad; ctx.fill();
+  text(`${Math.round(G.stamina)}/${maxStamina()}`, 232, 163, 14.5, '#fff', 'center', 700, 'system-ui, sans-serif');
+  const bait = currentBait();
+  button('bait', 278, 140, 216, 46, `${bait.icon} ${bait.name} (B)`, { alt: true, size: 15.5 });
   // day clock
-  const frac = clamp(G.timeLeft / DAY_SECONDS, 0, 1);
+  const frac = clamp(G.timeLeft / (G.mode === 'cup' ? 90 : DAY_SECONDS), 0, 1);
   panel(W / 2 - 150, 14, 300, 40);
   text('☀', W / 2 - 128, 34, 18, '#ffd97a', 'center');
   rrPath(W / 2 - 104, 27, 190, 13, 7); ctx.fillStyle = 'rgba(255,255,255,.16)'; ctx.fill();
@@ -728,23 +969,29 @@ function drawHUD() {
   rrPath(W / 2 - 104, 27, 190 * frac, 13, 7); ctx.fillStyle = cg; ctx.fill();
   text(`${Math.max(0, Math.ceil(G.timeLeft))}s`, W / 2 + 118, 34, 16, '#fff', 'center', 700, 'system-ui, sans-serif');
   // top-right buttons
-  button('shop', W - 356, 14, 104, 44, '🛒 Shop', { alt: true, size: 17 });
-  button('log', W - 240, 14, 104, 44, '📖 Log', { alt: true, size: 17 });
-  button('mute', W - 124, 14, 52, 44, isMuted() ? '🔇' : '🔊', { alt: true, size: 18 });
-  button('menu', W - 62, 14, 46, 44, '☰', { alt: true, size: 18 });
-  // spot tabs
+  button('shop', W - 472, 14, 104, 44, '🛒 Shop', { alt: true, size: 17 });
+  button('log', W - 356, 14, 104, 44, '📖 Log', { alt: true, size: 17 });
+  const questsDoneToday = G.quests.filter(q => q.done).length;
+  button('quests', W - 240, 14, 116, 44, `📜 Quests ${questsDoneToday}/3`, { alt: true, size: 15.5 });
+  button('mute', W - 112, 14, 48, 44, isMuted() ? '🔇' : '🔊', { alt: true, size: 18 });
+  button('menu', W - 56, 14, 44, 44, '☰', { alt: true, size: 18 });
+  if (G.mode === 'cup') {
+    const top = Math.max(...rivalScores(save.day, true).map(r => r.score));
+    text(`🏆 CUP · you ${G.dayCoins} vs best rival ${top}`, W / 2, 76, 17, G.dayCoins > top ? '#7fe0a8' : '#ffd97a', 'center', 800, 'system-ui, sans-serif');
+  }
+  // spot tabs (six waters)
   SPOTS.forEach((s, i) => {
     const unlocked = save.unlockedSpots[i];
-    const x = 16 + i * 158, y = 90;
+    const x = 16 + i * 132, y = 90;
     const active = G.spot === i;
     ctx.save();
     if (active) { ctx.shadowColor = 'rgba(255,190,80,.8)'; ctx.shadowBlur = 16; }
-    rrPath(x, y, 148, 42, 21);
+    rrPath(x, y, 124, 42, 21);
     ctx.fillStyle = active ? 'rgba(245,168,61,.92)' : unlocked ? 'rgba(16,42,66,.78)' : 'rgba(16,28,44,.6)';
     ctx.fill(); ctx.restore();
-    rrPath(x, y, 148, 42, 21); ctx.strokeStyle = 'rgba(255,255,255,.28)'; ctx.stroke();
-    text(unlocked ? s.name : `🔒 ${s.unlock}🪙`, x + 74, y + 22, 15.5, active ? '#3a2205' : unlocked ? '#eaf4ff' : '#7e93ab', 'center', 700, 'system-ui, sans-serif');
-    buttons.push({ id: 'spot' + i, x, y, w: 148, h: 42 });
+    rrPath(x, y, 124, 42, 21); ctx.strokeStyle = 'rgba(255,255,255,.28)'; ctx.stroke();
+    text(unlocked ? s.name : `🔒 ${s.unlock}🪙`, x + 62, y + 22, 13.5, active ? '#3a2205' : unlocked ? '#eaf4ff' : '#7e93ab', 'center', 700, 'system-ui, sans-serif');
+    buttons.push({ id: 'spot' + i, x, y, w: 124, h: 42 });
   });
   // message
   if (G.message && G.messageT > 0 && G.phase !== 'reeling' && G.phase !== 'charging') {
@@ -791,7 +1038,9 @@ function drawHUD() {
     const bw = 520, bx = W / 2 - bw / 2, by = H - 92;
     panel(bx - 18, by - 40, bw + 36, 96);
     const rar = RARITY[G.fish.rarity];
-    text(`${G.fish.name} · ${G.fishWeight.toFixed(2)} kg — ${G.holding ? 'REELING…' : 'HOLD to reel, release in the red!'}`, W / 2, by - 18, 17, rar.color, 'center', 800, 'system-ui, sans-serif');
+    const pers = PERSONALITY_LABEL[G.fishPersonality];
+    const matchNote = baitMatches(G.fish) ? ` · ${currentBait().icon} bait match!` : '';
+    text(`${G.fish.name} · ${G.fishWeight.toFixed(2)} kg · ${pers}${matchNote} — ${G.holding ? 'REELING…' : 'HOLD to reel, release in the red!'}`, W / 2, by - 18, 16.5, rar.color, 'center', 800, 'system-ui, sans-serif');
     // tension bar with safe zone
     rrPath(bx, by + 2, bw, 20, 10); ctx.fillStyle = 'rgba(255,255,255,.14)'; ctx.fill();
     ctx.fillStyle = 'rgba(127,224,168,.5)';
@@ -848,9 +1097,16 @@ function drawCatchCard() {
   hg.addColorStop(0, rar.glow); hg.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = hg; ctx.beginPath(); ctx.arc(W / 2, y + 132, 128, 0, 6.3); ctx.fill();
   drawFishShape(W / 2, y + 132 + Math.sin(G.t * 3) * 6, clamp(0.9 + c.weight * 0.06, 0.95, 1.9), f.hue, f.shape, 1, f.glow);
-  text(f.name, W / 2, y + 222, 32, '#ffffff', 'center', 800);
-  text(`${rar.label} · ${c.weight.toFixed(2)} kg · +${c.value} coins${G.perfect ? ' (perfect hook bonus)' : ''}`, W / 2, y + 254, 17.5, rar.color, 'center', 700, 'system-ui, sans-serif');
-  text(`“${f.blurb}”`, W / 2, y + 282, 15.5, '#b9d2e8', 'center', 500, 'Georgia, serif');
+  text(f.name, W / 2, y + 218, 32, '#ffffff', 'center', 800);
+  const bonuses = [
+    G.perfect ? 'perfect hook' : '',
+    c.cleanReel ? 'clean reel +15%' : '',
+    c.combo >= 2 ? `combo ×${c.combo}` : '',
+    PERSONALITY_LABEL[c.personality || personalityOf(f)],
+  ].filter(Boolean).join(' · ');
+  text(`${rar.label} · ${c.weight.toFixed(2)} kg · +${c.value} coins`, W / 2, y + 248, 17.5, rar.color, 'center', 700, 'system-ui, sans-serif');
+  text(bonuses, W / 2, y + 272, 14.5, '#ffd9ec', 'center', 700, 'system-ui, sans-serif');
+  text(c.eventNote || `“${f.blurb}”`, W / 2, y + 296, 15, c.eventNote ? '#ffd97a' : '#b9d2e8', 'center', c.eventNote ? 800 : 500, 'system-ui, sans-serif');
   button('keep', W / 2 - 110, y + h - 6, 220, 48, 'Keep fishing →', { glow: true });
 }
 
@@ -872,7 +1128,7 @@ function drawTitle() {
   ctx.strokeText('LANTERN TIDE', cx, H * 0.2);
   text('— cast · hook · reel · sell · upgrade —', cx, H * 0.2 + Math.min(118, W * 0.105) * 0.62, 21, '#eaf6ff', 'center', 600, 'Georgia, serif');
   // feature chips
-  const chips = ['🎣 Tension reeling', '✨ N→UR gacha fish', '💗 Companion Mimi', '🏮 4 fishing spots', '📖 Catch log', '🏆 10 achievements'];
+  const chips = ['🎣 Tension reeling', '✨ N→UR gacha fish', '💗 Companion Mimi', '🌸 6 fishing spots', '📜 Daily quests', '🏆 Festival Cup'];
   const cw = 196, total = chips.length * cw;
   chips.forEach((chip, i) => {
     const x = cx - total / 2 + i * cw + 6, y = H * 0.44;
@@ -893,11 +1149,13 @@ function drawTitle() {
     drawFishShape(fx, fy, i === 1 ? 1.25 : 1.0, f.hue, f.shape, i === 0 ? 1 : -1, true);
     text(f.name, fx, fy + 62, 15, RARITY[f.rarity].color, 'center', 700, 'system-ui, sans-serif');
   });
-  button('start', cx - 170, H * 0.705, 340, 62, save.totalCaught ? `▶  Fish Day ${save.day}` : '▶  Start Fishing', { glow: true, size: 25 });
-  button('shop', cx - 170, H * 0.705 + 76, 162, 48, '🛒 Shop', { alt: true });
-  button('log', cx + 8, H * 0.705 + 76, 162, 48, '📖 Catch Log', { alt: true });
-  text(`🪙 ${save.coins} · caught ${save.totalCaught} · species ${Object.keys(save.collection).length}/18 · best day +${save.bestDayCoins}`, cx, H - 62, 16.5, '#d7ecff', 'center', 600, 'system-ui, sans-serif');
-  text('Hold to charge · release to cast · click on the bite · hold & release to reel', cx, H - 32, 16, 'rgba(255,255,255,.8)', 'center', 600, 'system-ui, sans-serif');
+  button('start', cx - 262, H * 0.705, 340, 62, save.totalCaught ? `▶  Fish Day ${save.day}` : '▶  Start Fishing', { glow: true, size: 25 });
+  button('cup', cx + 92, H * 0.705, 170, 62, '🏆 Cup 90s', { size: 20 });
+  button('shop', cx - 262, H * 0.705 + 76, 162, 48, '🛒 Shop', { alt: true });
+  button('log', cx - 92, H * 0.705 + 76, 162, 48, '📖 Catch Log', { alt: true });
+  button('quests', cx + 78, H * 0.705 + 76, 184, 48, '📜 Quest Board', { alt: true });
+  text(`🪙 ${save.coins} · caught ${save.totalCaught} · species ${Object.keys(save.collection).length}/${FISH.length} · best day +${save.bestDayCoins}${save.cupBest ? ` · cup best ${save.cupBest}` : ''}${setBonus().name ? ` · ${setBonus().name} active` : ''}`, cx, H - 62, 16.5, '#d7ecff', 'center', 600, 'system-ui, sans-serif');
+  text('Hold to charge · release to cast · click on the bite · hold & release to reel · B swaps bait', cx, H - 32, 16, 'rgba(255,255,255,.8)', 'center', 600, 'system-ui, sans-serif');
 }
 
 function drawShop() {
@@ -905,10 +1163,14 @@ function drawShop() {
   const w = Math.min(880, W - 60), h = Math.min(600, H - 70);
   const x = W / 2 - w / 2, y = H / 2 - h / 2;
   panel(x, y, w, h, 'rgba(10,26,46,.96)');
-  text('🛒  Harbour Shop', x + 36, y + 46, 34, '#ffd97a', 'left', 800);
-  text(`🪙 ${save.coins} coins`, x + w - 36, y + 46, 24, '#ffd97a', 'right', 800, 'system-ui, sans-serif');
+  text('🛒  Harbour Shop', x + 36, y + 40, 32, '#ffd97a', 'left', 800);
+  text(`🪙 ${save.coins} coins`, x + w - 36, y + 40, 24, '#ffd97a', 'right', 800, 'system-ui, sans-serif');
+  text(setBonus().name
+    ? `✨ ${setBonus().name} set active — luck ×${setBonus().luck}, safer line. Raise every slot for the next set!`
+    : '✨ Gear sets: raise ALL four slots to tier 2+ for luck and a safer line.',
+  x + 36, y + 68, 15, '#ffd9ec', 'left', 600, 'system-ui, sans-serif');
   GEAR.forEach((g, i) => {
-    const gy = y + 92 + i * 104;
+    const gy = y + 84 + i * 102;
     const lvl = save.gear[g.id], cost = gearCost(g);
     rrPath(x + 28, gy, w - 56, 92, 16); ctx.fillStyle = 'rgba(255,255,255,.055)'; ctx.fill();
     rrPath(x + 28, gy, w - 56, 92, 16); ctx.strokeStyle = 'rgba(255,255,255,.14)'; ctx.stroke();
@@ -931,53 +1193,121 @@ function drawLog() {
   const x = W / 2 - w / 2, y = H / 2 - h / 2;
   panel(x, y, w, h, 'rgba(10,26,46,.96)');
   const found = Object.keys(save.collection).length;
-  text('📖  Catch Log', x + 36, y + 46, 34, '#ffd97a', 'left', 800);
-  text(`${found}/18 species · ${save.totalCaught} caught · 🪙${save.totalEarned} earned`, x + w - 36, y + 46, 18, '#cfe4f5', 'right', 600, 'system-ui, sans-serif');
-  const cols = 3, cw = (w - 72) / cols, ch = 104;
-  FISH.forEach((f, i) => {
-    const cx0 = x + 28 + (i % cols) * cw, cy0 = y + 84 + ((i / cols) | 0) * ch;
+  text('📖  Catch Log', x + 36, y + 40, 32, '#ffd97a', 'left', 800);
+  text(`${found}/${FISH.length} species · ${save.totalCaught} caught · 🪙${save.totalEarned} earned · milestones 8/16/24/34 pay coins`, x + w - 36, y + 40, 16.5, '#cfe4f5', 'right', 600, 'system-ui, sans-serif');
+  const cols = 3, cw = (w - 72) / cols, ch = 42;
+  const sortedFish = [...FISH].sort((a, b) => a.spot - b.spot || a.rarity - b.rarity);
+  sortedFish.forEach((f, i) => {
+    const cx0 = x + 28 + (i % cols) * cw, cy0 = y + 62 + ((i / cols) | 0) * ch;
     const rec = save.collection[f.id];
-    rrPath(cx0 + 4, cy0 + 4, cw - 8, ch - 8, 14);
+    rrPath(cx0 + 3, cy0 + 2, cw - 6, ch - 5, 10);
     ctx.fillStyle = rec ? 'rgba(255,255,255,.07)' : 'rgba(255,255,255,.03)'; ctx.fill();
-    rrPath(cx0 + 4, cy0 + 4, cw - 8, ch - 8, 14);
+    rrPath(cx0 + 3, cy0 + 2, cw - 6, ch - 5, 10);
     ctx.strokeStyle = rec ? RARITY[f.rarity].color + '88' : 'rgba(255,255,255,.1)'; ctx.stroke();
     if (rec) {
-      drawFishShape(cx0 + 62, cy0 + 44, 0.62, f.hue, f.shape, 1, f.glow);
-      text(f.name, cx0 + 118, cy0 + 30, 16.5, '#fff', 'left', 800, 'system-ui, sans-serif');
-      text(`${'★'.repeat(RARITY[f.rarity].stars)} ${RARITY[f.rarity].label} · ${SPOTS[f.spot].name}`, cx0 + 118, cy0 + 53, 13.5, RARITY[f.rarity].color, 'left', 600, 'system-ui, sans-serif');
-      text(`×${rec.count} · best ${rec.best.toFixed(2)} kg`, cx0 + 118, cy0 + 74, 13.5, '#a9c6de', 'left', 500, 'system-ui, sans-serif');
+      drawFishShape(cx0 + 34, cy0 + 20, 0.34, f.hue, f.shape, 1, f.glow);
+      text(f.name, cx0 + 66, cy0 + 14, 13.5, '#fff', 'left', 800, 'system-ui, sans-serif');
+      text(`${'★'.repeat(RARITY[f.rarity].stars)} ${SPOTS[f.spot].name} · ×${rec.count} · best ${rec.best.toFixed(2)}kg`, cx0 + 66, cy0 + 30, 11.5, RARITY[f.rarity].color, 'left', 600, 'system-ui, sans-serif');
     } else {
-      drawFishShape(cx0 + 62, cy0 + 44, 0.62, 220, 'slim', 1, false, 0.22);
-      text('???', cx0 + 118, cy0 + 36, 17, '#6d8299', 'left', 800, 'system-ui, sans-serif');
-      text(`${RARITY[f.rarity].label} · ${SPOTS[f.spot].name}`, cx0 + 118, cy0 + 60, 13.5, '#5d7189', 'left', 600, 'system-ui, sans-serif');
+      drawFishShape(cx0 + 34, cy0 + 20, 0.34, 220, 'slim', 1, false, 0.22);
+      text('???', cx0 + 66, cy0 + 14, 13.5, '#6d8299', 'left', 800, 'system-ui, sans-serif');
+      text(`${RARITY[f.rarity].label} · ${SPOTS[f.spot].name} · ${PERSONALITY_LABEL[personalityOf(f)]}`, cx0 + 66, cy0 + 30, 11.5, '#5d7189', 'left', 600, 'system-ui, sans-serif');
     }
   });
   button('close', W / 2 - 110, y + h - 60, 220, 46, 'Back to the water', { glow: true, size: 17 });
 }
 
+function drawQuests() {
+  ctx.fillStyle = 'rgba(5,14,26,.72)'; ctx.fillRect(0, 0, W, H);
+  const w = Math.min(820, W - 60), h = Math.min(560, H - 70);
+  const x = W / 2 - w / 2, y = H / 2 - h / 2;
+  panel(x, y, w, h, 'rgba(16,30,52,.97)', 'rgba(255,183,213,.55)');
+  text('📜  Harbour Commissions', x + 36, y + 48, 33, '#ffd9ec', 'left', 800);
+  text(`Day ${save.day} · ${save.questsDone} completed all-time`, x + w - 36, y + 48, 17, '#cfe4f5', 'right', 600, 'system-ui, sans-serif');
+  text('Three commissions are pinned each morning. Rewards pay out the moment you finish one.', x + 36, y + 80, 15.5, '#a9c6de', 'left', 500, 'system-ui, sans-serif');
+  const quests = G.quests.length ? G.quests : rollQuests(save.day);
+  quests.forEach((q, i) => {
+    const qy = y + 104 + i * 104;
+    const prog = Math.min(questProgress(q), q.target);
+    rrPath(x + 28, qy, w - 56, 92, 16);
+    ctx.fillStyle = q.done ? 'rgba(127,224,168,.14)' : 'rgba(255,255,255,.055)'; ctx.fill();
+    rrPath(x + 28, qy, w - 56, 92, 16);
+    ctx.strokeStyle = q.done ? 'rgba(127,224,168,.7)' : 'rgba(255,255,255,.14)'; ctx.stroke();
+    text(q.icon, x + 76, qy + 46, 38, '#fff', 'center');
+    text(q.text, x + 122, qy + 30, 21, q.done ? '#7fe0a8' : '#ffffff', 'left', 800, 'system-ui, sans-serif');
+    rrPath(x + 122, qy + 52, w - 330, 15, 8); ctx.fillStyle = 'rgba(255,255,255,.15)'; ctx.fill();
+    const pg = ctx.createLinearGradient(x + 122, 0, x + w - 208, 0);
+    pg.addColorStop(0, '#ff9ecb'); pg.addColorStop(1, '#ffd257');
+    rrPath(x + 122, qy + 52, (w - 330) * (q.target ? prog / q.target : 0), 15, 8);
+    ctx.fillStyle = pg; ctx.fill();
+    text(`${prog}/${q.target}`, x + w - 196, qy + 60, 16, '#fff', 'left', 700, 'system-ui, sans-serif');
+    text(q.done ? '✅ PAID' : `🪙 ${q.reward}`, x + w - 92, qy + 34, 20, q.done ? '#7fe0a8' : '#ffd97a', 'center', 800, 'system-ui, sans-serif');
+  });
+  // bait counter guide
+  const by = y + 424;
+  text('🎯 Bait counters (press B in game):', x + 36, by, 17, '#ffd97a', 'left', 800, 'system-ui, sans-serif');
+  BAITS.forEach((b, i) => {
+    const bx = x + 36 + i * ((w - 72) / 4);
+    rrPath(bx, by + 16, (w - 72) / 4 - 10, 58, 13);
+    ctx.fillStyle = save.baitType === i ? 'rgba(245,168,61,.25)' : 'rgba(255,255,255,.05)'; ctx.fill();
+    rrPath(bx, by + 16, (w - 72) / 4 - 10, 58, 13);
+    ctx.strokeStyle = save.baitType === i ? '#ffd257' : 'rgba(255,255,255,.14)'; ctx.stroke();
+    text(`${b.icon} ${b.name}`, bx + ((w - 72) / 4 - 10) / 2, by + 36, 14.5, '#fff', 'center', 800, 'system-ui, sans-serif');
+    text(`loves ${PERSONALITY_LABEL[b.loves]}`, bx + ((w - 72) / 4 - 10) / 2, by + 57, 12.5, '#a9c6de', 'center', 600, 'system-ui, sans-serif');
+  });
+  button('close', W / 2 - 110, y + h - 58, 220, 46, 'Back to the water', { glow: true, size: 17 });
+}
+
 function drawDayEnd() {
   ctx.fillStyle = 'rgba(5,14,26,.66)'; ctx.fillRect(0, 0, W, H);
-  const w = Math.min(760, W - 60), h = Math.min(600, H - 70);
+  const w = Math.min(1020, W - 60), h = Math.min(620, H - 70);
   const x = W / 2 - w / 2, y = H / 2 - h / 2;
   panel(x, y, w, h, 'rgba(10,26,46,.96)', 'rgba(255,210,87,.55)');
-  text('🌅  The Day\'s Worth', W / 2, y + 52, 38, '#ffd97a', 'center', 800);
+  text(G.mode === 'cup' ? '🏆  Festival Cup Results' : '🌅  The Day\'s Worth', W / 2, y + 48, 38, '#ffd97a', 'center', 800);
   const grade = G.dayCoins >= 600 ? 'S' : G.dayCoins >= 380 ? 'A' : G.dayCoins >= 220 ? 'B' : G.dayCoins >= 110 ? 'C' : 'D';
   ctx.save(); ctx.shadowColor = '#ffd257'; ctx.shadowBlur = 30;
-  ctx.fillStyle = '#ffd257'; ctx.beginPath(); ctx.arc(x + w - 96, y + 108, 44, 0, 6.3); ctx.fill(); ctx.restore();
-  text(grade, x + w - 96, y + 110, 46, '#6b3d05', 'center', 900, 'Georgia, serif');
-  text(`+${G.dayCoins} coins`, x + 44, y + 104, 34, '#ffffff', 'left', 800, 'system-ui, sans-serif');
-  text(`${G.dayCaught.length} fish · best day +${save.bestDayCoins} · 🪙 ${save.coins} total`, x + 44, y + 140, 17, '#a9c6de', 'left', 600, 'system-ui, sans-serif');
+  ctx.fillStyle = '#ffd257'; ctx.beginPath(); ctx.arc(x + 566, y + 108, 42, 0, 6.3); ctx.fill(); ctx.restore();
+  text(grade, x + 566, y + 110, 44, '#6b3d05', 'center', 900, 'Georgia, serif');
+  text(`+${G.dayCoins} coins`, x + 44, y + 100, 34, '#ffffff', 'left', 800, 'system-ui, sans-serif');
+  const questsDone = G.quests.filter(q => q.done).length;
+  text(`${G.dayCaught.length} fish · quests ${questsDone}/3 · best day +${save.bestDayCoins} · 🪙 ${save.coins} total`, x + 44, y + 136, 16.5, '#a9c6de', 'left', 600, 'system-ui, sans-serif');
+  // left: top of the basket
   const sorted = [...G.dayCaught].sort((a, b) => b.value - a.value).slice(0, 6);
-  if (!sorted.length) text('An empty basket… the fish win today. Tomorrow!', W / 2, y + 220, 19, '#cfe4f5', 'center', 600, 'system-ui, sans-serif');
+  if (!sorted.length) text('An empty basket… the fish win today. Tomorrow!', x + 320, y + 230, 18, '#cfe4f5', 'center', 600, 'system-ui, sans-serif');
   sorted.forEach((c, i) => {
-    const ry = y + 188 + i * 52;
-    rrPath(x + 36, ry, w - 72, 44, 12); ctx.fillStyle = 'rgba(255,255,255,.06)'; ctx.fill();
+    const ry = y + 168 + i * 52;
+    rrPath(x + 36, ry, 560, 44, 12); ctx.fillStyle = 'rgba(255,255,255,.06)'; ctx.fill();
     text(`${i + 1}.`, x + 58, ry + 23, 17, '#ffd97a', 'left', 800, 'system-ui, sans-serif');
     drawFishShape(x + 118, ry + 22, 0.4, c.fish.hue, c.fish.shape === 'kraken' ? 'round' : c.fish.shape, 1, c.fish.glow);
     text(c.fish.name, x + 168, ry + 23, 17.5, '#fff', 'left', 700, 'system-ui, sans-serif');
-    text(`${c.weight.toFixed(2)} kg`, x + w - 170, ry + 23, 16, '#a9c6de', 'right', 600, 'system-ui, sans-serif');
-    text(`+${c.value} 🪙`, x + w - 56, ry + 23, 17, '#ffd97a', 'right', 800, 'system-ui, sans-serif');
+    text(`${c.weight.toFixed(2)} kg`, x + 486, ry + 23, 16, '#a9c6de', 'right', 600, 'system-ui, sans-serif');
+    text(`+${c.value} 🪙`, x + 576, ry + 23, 17, '#ffd97a', 'right', 800, 'system-ui, sans-serif');
   });
+  // right: harbour leaderboard vs the rivals
+  const lx = x + 624, lw = w - 660;
+  rrPath(lx, y + 84, lw, 396, 16); ctx.fillStyle = 'rgba(255,210,87,.07)'; ctx.fill();
+  rrPath(lx, y + 84, lw, 396, 16); ctx.strokeStyle = 'rgba(255,210,87,.4)'; ctx.stroke();
+  text('🏮 Harbour Leaderboard', lx + lw / 2, y + 112, 19, '#ffd97a', 'center', 800, 'system-ui, sans-serif');
+  const board = [...rivalScores(save.day - 1, G.mode === 'cup'),
+    { name: 'You + Mimi', emoji: '🎣', score: G.dayCoins, you: true }]
+    .sort((a, b) => b.score - a.score);
+  board.forEach((r, i) => {
+    const ry = y + 140 + i * 54;
+    if (r.you) {
+      rrPath(lx + 12, ry, lw - 24, 46, 12);
+      ctx.fillStyle = 'rgba(245,168,61,.3)'; ctx.fill();
+      rrPath(lx + 12, ry, lw - 24, 46, 12); ctx.strokeStyle = '#ffd257'; ctx.stroke();
+    }
+    const medal = ['🥇', '🥈', '🥉'][i] || `${i + 1}.`;
+    text(medal, lx + 36, ry + 24, 19, '#fff', 'center');
+    text(`${r.emoji} ${r.name}`, lx + 64, ry + 24, 16.5, r.you ? '#ffe9bf' : '#eaf4ff', 'left', r.you ? 800 : 600, 'system-ui, sans-serif');
+    text(`${r.score}`, lx + lw - 24, ry + 24, 17, '#ffd97a', 'right', 800, 'system-ui, sans-serif');
+  });
+  const myRank = board.findIndex(r => r.you) + 1;
+  text(myRank === 1 ? '👑 Top of the harbour! Mimi is insufferable now.'
+    : `Rank #${myRank} — ${board[0].score - G.dayCoins} coins behind ${board[0].name}`,
+  lx + lw / 2, y + 462, 14.5, '#ffd9ec', 'center', 700, 'system-ui, sans-serif');
+  drawMimi(x + 70, y + h - 108, 0.72, myRank === 1 ? 'excited' : 'idle');
   button('nextday', W / 2 - 250, y + h - 70, 240, 54, `▶  Fish Day ${save.day}`, { glow: true, size: 19 });
   button('shop', W / 2 + 10, y + h - 70, 240, 54, '🛒 Upgrade gear', { alt: true, size: 19 });
 }
@@ -993,6 +1323,7 @@ function render() {
   else if (G.screen === 'play') drawHUD();
   else if (G.screen === 'shop') { if (G.returnTo === 'play') drawHUD(); drawShop(); }
   else if (G.screen === 'log') { if (G.returnTo === 'play') drawHUD(); drawLog(); }
+  else if (G.screen === 'quests') { if (G.returnTo === 'play') drawHUD(); drawQuests(); }
   else if (G.screen === 'dayend') drawDayEnd();
 }
 
@@ -1006,9 +1337,17 @@ function press(x, y) {
 }
 function activate(id) {
   sfx.click();
-  if (id === 'start' || id === 'nextday') startDay();
+  if (id === 'start' || id === 'nextday') startDay('day');
+  else if (id === 'cup') startDay('cup');
+  else if (id === 'bait') {
+    save.baitType = (save.baitType + 1) % BAITS.length; persist();
+    const b = currentBait();
+    say(`${b.icon} ${b.name} — ${b.desc}.`);
+    floater(W * 0.42, H * 0.3, `${b.icon} ${b.name}`, '#ffd9ec');
+  }
   else if (id === 'shop') { G.returnTo = G.screen === 'dayend' ? 'dayend' : G.screen; G.screen = 'shop'; }
   else if (id === 'log') { G.returnTo = G.screen; G.screen = 'log'; }
+  else if (id === 'quests') { if (!G.quests.length) G.quests = rollQuests(save.day); G.returnTo = G.screen; G.screen = 'quests'; }
   else if (id === 'close') G.screen = G.returnTo === 'play' ? 'play' : G.returnTo === 'dayend' ? 'dayend' : 'title';
   else if (id === 'menu') { G.screen = 'title'; G.phase = 'idle'; G.bobber = null; }
   else if (id === 'mute') { setMuted(!isMuted()); save.muted = isMuted(); persist(); }
@@ -1016,12 +1355,12 @@ function activate(id) {
   else if (id.startsWith('spot')) {
     const i = +id.slice(4), s = SPOTS[i];
     if (save.unlockedSpots[i]) {
-      if (G.phase === 'idle' || G.phase === 'caught') { G.spot = i; G.phase = 'idle'; G.bobber = null; G.catchCard = null; say(`${s.name} — ${s.desc}`); if (i === 3) { save.visitedDeep = true; checkAchievements(); } }
+      if (G.phase === 'idle' || G.phase === 'caught') { G.spot = i; G.phase = 'idle'; G.bobber = null; G.catchCard = null; say(`${s.name} — ${s.desc}`); markVisited(); checkAchievements(); }
       else say('Finish this cast first!');
     } else if (save.coins >= s.unlock) {
       save.coins -= s.unlock; save.unlockedSpots[i] = true; G.spot = i; persist();
       sfx.buy(); say(`Unlocked ${s.name}! ${s.desc}`);
-      if (i === 3) { save.visitedDeep = true; checkAchievements(); }
+      markVisited(); checkAchievements();
     } else { sfx.deny(); say(`${s.name} needs ${s.unlock} coins to unlock.`); }
   }
   else if (id.startsWith('buy-')) {
@@ -1067,11 +1406,13 @@ window.addEventListener('keydown', e => {
   }
   if (e.code === 'KeyS' && G.screen === 'play') activate('shop');
   if (e.code === 'KeyL' && G.screen === 'play') activate('log');
+  if (e.code === 'KeyQ' && (G.screen === 'play' || G.screen === 'title')) activate('quests');
+  if (e.code === 'KeyB' && G.screen === 'play') activate('bait');
   if (e.code === 'Escape') {
-    if (G.screen === 'shop' || G.screen === 'log') activate('close');
+    if (G.screen === 'shop' || G.screen === 'log' || G.screen === 'quests') activate('close');
     else if (G.screen === 'play') activate('menu');
   }
-  if (['Digit1', 'Digit2', 'Digit3', 'Digit4'].includes(e.code) && G.screen === 'play') {
+  if (['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6'].includes(e.code) && G.screen === 'play') {
     activate('spot' + (parseInt(e.code.slice(5), 10) - 1));
   }
 });
@@ -1086,36 +1427,53 @@ window.addEventListener('keyup', e => {
 // ---------- screenshot presets (deterministic states for the dossier) ----------
 function setupShot() {
   if (!SHOT) return;
-  save.coins = 860; save.totalCaught = 23; save.affinity = 47; save.day = 4; save.bestDayCoins = 412;
-  save.gear = { rod: 2, reel: 2, bait: 1, boat: 1 };
-  save.unlockedSpots = [true, true, true, true];
-  save.collection = { sardine: { count: 6, best: 0.28 }, seabream: { count: 3, best: 1.9 }, trout: { count: 2, best: 2.6 }, tang: { count: 1, best: 0.9 }, angler: { count: 1, best: 3.4 } };
-  if (SHOT === 'start') { G.screen = 'title'; G.spot = 0; }
+  save.coins = 1240; save.totalCaught = 58; save.affinity = 96; save.day = 7; save.bestDayCoins = 512;
+  save.gear = { rod: 2, reel: 2, bait: 2, boat: 2 };
+  save.unlockedSpots = [true, true, true, true, true, true];
+  save.baitType = 3; save.questsDone = 11; save.bestCombo = 7; save.treasures = 4;
+  save.collection = {
+    sardine: { count: 6, best: 0.28 }, seabream: { count: 3, best: 1.9 }, trout: { count: 2, best: 2.6 },
+    tang: { count: 1, best: 0.9 }, angler: { count: 1, best: 3.4 }, sakurafish: { count: 4, best: 0.6 },
+    koiwhite: { count: 2, best: 2.8 }, starfish: { count: 1, best: 0.7 },
+  };
+  G.quests = rollQuests(save.day);
+  G.quests[0].done = true;
+  if (SHOT === 'start') { G.screen = 'title'; G.spot = 4; G.weather = WEATHERS[4]; }
   if (SHOT === 'play') {
-    G.screen = 'play'; G.spot = 2; G.weather = WEATHERS[3]; G.timeLeft = 96;
-    G.dayCoins = 148; G.combo = 3;
-    G.dayCaught = [{ fish: FISH[10], weight: 0.9, value: 42 }, { fish: FISH[11], weight: 5.2, value: 71 }];
-    G.phase = 'reeling'; G.fish = FISH[11]; G.fishWeight = 6.84; G.fishDist = 0.42; G.tension = 0.52; G.holding = false; G.mimiLine = 'SR aura! Ease off in the red, senpai!'; G.mimiT = 99;
+    // Sakura River, reeling an SSR River Lantern Eel under petal drift
+    G.screen = 'play'; G.spot = 4; G.weather = WEATHERS[4]; G.timeLeft = 104;
+    G.dayCoins = 264; G.combo = 5; G.stamina = 78;
+    G.dayCaught = [
+      { fish: FISH[26], weight: 0.55, value: 34 }, { fish: FISH[27], weight: 2.8, value: 96 },
+      { fish: FISH[26], weight: 0.4, value: 28 },
+    ];
+    G.phase = 'reeling'; G.fish = FISH[28]; G.fishWeight = 3.92; G.fishDist = 0.4; G.tension = 0.5;
+    G.maxTension = 0.5; G.fishPersonality = personalityOf(FISH[28]); G.holding = false;
+    G.mimiLine = 'SSR aura in the petals! Ease off in the red, senpai!'; G.mimiT = 99;
     G.bobber = { x: W * 0.66, y: H * 0.68, landed: true };
-    say('Coral Grouper on the line — ease off in the red!');
+    say('River Lantern Eel on the line — ease off in the red!');
     for (let i = 0; i < 26; i++) splash(W * 0.66 + rr(-30, 30), H * 0.68, 2);
   }
   if (SHOT === 'deep') {
-    G.screen = 'play'; G.spot = 3; G.weather = WEATHERS[0]; G.timeLeft = 61;
-    G.dayCoins = 296; G.combo = 5;
-    G.dayCaught = [{ fish: FISH[14], weight: 3.4, value: 96 }];
-    G.phase = 'bite'; G.fish = FISH[16]; G.fishWeight = 32.5; G.biteWindow = 0.82;
+    // Starfall Lagoon, a Moon Whale Calf takes the bait under shooting stars
+    G.screen = 'play'; G.spot = 5; G.weather = WEATHERS[5]; G.timeLeft = 58;
+    G.dayCoins = 431; G.combo = 7; G.stamina = 64;
+    G.dayCaught = [{ fish: FISH[30], weight: 0.7, value: 112 }, { fish: FISH[31], weight: 1.8, value: 238 }];
+    G.phase = 'bite'; G.fish = FISH[32]; G.fishWeight = 64.2; G.biteWindow = 0.85;
     G.bobber = { x: W * 0.72, y: H * 0.70, landed: true };
-    say('❗ Something huge is under the lantern light…');
-    for (let i = 0; i < 20; i++) splash(W * 0.72 + rr(-36, 36), H * 0.70, 2);
+    G.mimiLine = 'UR aura!! The Moon Whale is singing, senpai!!'; G.mimiT = 99;
+    say('❗ Something enormous is rising through the starlight…');
+    for (let i = 0; i < 24; i++) splash(W * 0.72 + rr(-40, 40), H * 0.70, 2);
   }
   if (SHOT === 'end') {
-    G.screen = 'dayend'; G.spot = 2; G.dayCoins = 486;
+    G.screen = 'dayend'; G.spot = 4; G.mode = 'cup'; G.dayCoins = 642;
+    save.day = 8; // endDay already advanced the counter
     G.dayCaught = [
-      { fish: FISH[13], weight: 12.4, value: 168 }, { fish: FISH[12], weight: 0.16, value: 132 },
-      { fish: FISH[11], weight: 6.84, value: 88 }, { fish: FISH[10], weight: 1.05, value: 51 },
-      { fish: FISH[9], weight: 0.32, value: 27 }, { fish: FISH[2], weight: 1.9, value: 20 },
+      { fish: FISH[29], weight: 9.6, value: 388 }, { fish: FISH[28], weight: 3.92, value: 196 },
+      { fish: FISH[27], weight: 2.8, value: 96 }, { fish: FISH[13], weight: 12.4, value: 168 },
+      { fish: FISH[26], weight: 0.55, value: 34 }, { fish: FISH[12], weight: 0.16, value: 132 },
     ];
+    G.quests.forEach(q => { q.done = true; });
   }
 }
 setupShot();
